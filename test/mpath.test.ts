@@ -1,37 +1,106 @@
 import _ from 'lodash';
-import Async from 'async';
-import chai from 'chai';
-import mongoose from 'mongoose';
-import MpathPlugin from './../lib/mpath';
-import sinon from 'sinon';
-
-require('sinon-mongoose');
-chai.use(require('chai-subset'));
+import mongoose, { type SchemaDefinition, type Types } from 'mongoose';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  chai,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import MpathPlugin, {
+  type MpathDocument,
+  type MpathFields,
+  type MpathMethods,
+  type MpathModel,
+  type MpathOptions,
+  type MpathStatics,
+  type MpathVirtuals,
+} from '../src/mpath';
 
 const should = chai.should();
 
-mongoose.Promise = global.Promise;
-mongoose.set('strictQuery', false);
+// chai.should() also extends primitives and arrays at runtime, @types/chai only types Object
+declare global {
+  interface Object {
+    should: Chai.Assertion;
+  }
+  interface String {
+    should: Chai.Assertion;
+  }
+  interface Number {
+    should: Chai.Assertion;
+  }
+  interface Array<T> {
+    should: Chai.Assertion;
+  }
+}
 
-describe('mpath plugin', () => {
-  // Utils
-  const locationsToPathObject = (locations) =>
-    locations.reduce((result, location) => {
-      result[location.name] = location.path;
-      return result;
-    }, {});
+// typed the way a TypeScript user of the plugin would
+interface LocationAttrs {
+  _id: string;
+  name: string;
+}
+type LocationDoc = MpathDocument<LocationAttrs, string>;
+type LocationModel = MpathModel<LocationAttrs, string>;
 
-  // Mongoose
-  let dbConnection;
-  let Location;
-  let LocationSchema = new mongoose.Schema({ _id: String, name: String });
+// a model of a schema using the plugin, typed as the README shows
+const createModel = <T, TId = Types.ObjectId>(
+  definition: SchemaDefinition,
+  options: MpathOptions
+) => {
+  const schema = new mongoose.Schema<
+    T & MpathFields<TId>,
+    MpathModel<T, TId>,
+    MpathMethods<T, TId>,
+    Record<string, never>,
+    MpathVirtuals,
+    MpathStatics<T, TId>
+  >(definition);
+  schema.plugin(MpathPlugin, options);
+  return mongoose.model<T & MpathFields<TId>, MpathModel<T, TId>>(
+    options.modelName,
+    schema
+  );
+};
 
-  LocationSchema.plugin(MpathPlugin, {
+const createLocationSchema = (onDelete: MpathOptions['onDelete']) => {
+  const schema = new mongoose.Schema<
+    LocationAttrs & MpathFields<string>,
+    LocationModel,
+    MpathMethods<LocationAttrs, string>,
+    Record<string, never>,
+    MpathVirtuals,
+    MpathStatics<LocationAttrs, string>
+  >({ _id: String, name: String });
+
+  schema.plugin(MpathPlugin, {
     modelName: 'Location',
     idType: String,
     pathSeparator: '#',
-    onDelete: 'REPARENT',
+    onDelete,
   });
+
+  return schema;
+};
+
+mongoose.set('strictQuery', false);
+
+// document.remove() exists only in Mongoose 6
+const hasRemove = 'remove' in mongoose.Model.prototype;
+const removeDoc = (doc: object) =>
+  (doc as { remove(): Promise<unknown> }).remove();
+
+describe('mpath plugin', () => {
+  // Utils
+  const locationsToPathObject = (locations: LocationDoc[]): object =>
+    Object.fromEntries(locations.map((l) => [l.name, l.path]));
+
+  // Mongoose
+  let Location: LocationModel;
+  let LocationSchema = createLocationSchema('REPARENT');
 
   /*
   Sample locations
@@ -44,12 +113,12 @@ describe('mpath plugin', () => {
         skansen
   */
 
-  let africa;
-  let europe;
-  let sweden;
-  let stockholm;
-  let skansen;
-  let norway;
+  let africa: LocationDoc;
+  let europe: LocationDoc;
+  let sweden: LocationDoc;
+  let stockholm: LocationDoc;
+  let skansen: LocationDoc;
+  let norway: LocationDoc;
 
   const createLocations = async () => {
     africa = new Location({ _id: 'af', name: 'Africa' });
@@ -77,16 +146,15 @@ describe('mpath plugin', () => {
   };
 
   // Set up the fixture
-  before(async () => {
-    dbConnection = await mongoose.connect(
-      'mongodb://localhost:27017/mongoose-path-tree',
-      {
-        connectTimeoutMS: 3000,
-        keepAlive: true,
-      }
-    );
+  beforeAll(async () => {
+    await mongoose.connect('mongodb://localhost:27017/mongoose-path-tree', {
+      connectTimeoutMS: 3000,
+    });
 
-    Location = mongoose.model('Location', LocationSchema);
+    Location = mongoose.model<
+      LocationAttrs & MpathFields<string>,
+      LocationModel
+    >('Location', LocationSchema);
   });
 
   beforeEach(async () => {
@@ -122,12 +190,9 @@ describe('mpath plugin', () => {
     });
 
     it('should add fields to schema (default options)', () => {
-      const DefaultLocationSchema = new mongoose.Schema({ name: String });
-      DefaultLocationSchema.plugin(MpathPlugin, { modelName: 'SomeLocation' });
-
-      const LocationModel = dbConnection.model(
-        'SomeLocation',
-        DefaultLocationSchema
+      const LocationModel = createModel<{ name: string }>(
+        { name: String },
+        { modelName: 'SomeLocation' }
       );
 
       const schemaPaths = LocationModel.schema.paths;
@@ -139,20 +204,9 @@ describe('mpath plugin', () => {
     it('should add fields to schema (custom options)', async () => {
       const randomId = () => _.shuffle(_.range(0, 9)).join('');
 
-      const CustomLocationSchema = new mongoose.Schema({
-        _id: { type: String, default: randomId },
-        name: String,
-      });
-
-      CustomLocationSchema.plugin(MpathPlugin, {
-        modelName: 'SomeOtherLocation',
-        idType: String,
-        pathSeparator: '|',
-      });
-
-      const CustomLocation = mongoose.model(
-        'SomeOtherLocation',
-        CustomLocationSchema
+      const CustomLocation = createModel<LocationAttrs, string>(
+        { _id: { type: String, default: randomId }, name: String },
+        { modelName: 'SomeOtherLocation', idType: String, pathSeparator: '|' }
       );
       await CustomLocation.deleteMany({}); // delete existing entries
 
@@ -178,23 +232,23 @@ describe('mpath plugin', () => {
 
   describe('pre save middleware', () => {
     it("should not perform any operations when document isn't new or hasn't changed parent", async () => {
-      sinon.spy(sweden.collection, 'updateMany');
+      const updateMany = vi.spyOn(sweden.collection, 'updateMany');
 
       const pathBeforeSave = sweden.path;
 
       await sweden.save();
 
       sweden.path.should.equal(pathBeforeSave);
-      sinon.assert.notCalled(sweden.collection.updateMany);
+      expect(updateMany).not.toHaveBeenCalled();
     });
 
     it('should set parent', () => {
       should.not.exist(africa.parent);
       should.not.exist(europe.parent);
-      norway.parent.should.equal(europe._id);
-      sweden.parent.should.equal(europe._id);
-      stockholm.parent.should.equal(sweden._id);
-      skansen.parent.should.equal(stockholm._id);
+      should.equal(norway.parent, europe._id);
+      should.equal(sweden.parent, europe._id);
+      should.equal(stockholm.parent, sweden._id);
+      should.equal(skansen.parent, stockholm._id);
     });
 
     it('should set path', () => {
@@ -207,7 +261,7 @@ describe('mpath plugin', () => {
     });
 
     it('should update child paths', async () => {
-      sweden.parent = africa;
+      sweden.parent = africa._id;
       await sweden.save();
 
       const locations = await Location.find({});
@@ -223,19 +277,11 @@ describe('mpath plugin', () => {
       });
     });
 
-    it('should allow empty parent when using string as ID type', async function () {
+    it('should allow empty parent when using string as ID type', async () => {
       const randomId = () => _.shuffle(_.range(0, 9)).join('');
-      const LocationSchema = new mongoose.Schema({
-        _id: { type: String, default: randomId },
-        name: String,
-      });
-      LocationSchema.plugin(MpathPlugin, {
-        modelName: 'LocationWithStringAsIdType',
-        idType: String,
-      });
-      const LocationModel = mongoose.model(
-        'LocationWithStringAsIdType',
-        LocationSchema
+      const LocationModel = createModel<LocationAttrs, string>(
+        { _id: { type: String, default: randomId }, name: String },
+        { modelName: 'LocationWithStringAsIdType', idType: String }
       );
       await LocationModel.deleteMany({});
 
@@ -246,8 +292,9 @@ describe('mpath plugin', () => {
 
   describe('pre remove middleware', () => {
     it('should not reparent/delete children when path is undefined', async () => {
+      // @ts-expect-error path is always set by the plugin, unset it to test the guard
       sweden.path = undefined;
-      await sweden.remove();
+      await sweden.deleteOne();
 
       const locations = await Location.find({});
       const pathObject = locationsToPathObject(locations);
@@ -263,7 +310,7 @@ describe('mpath plugin', () => {
 
     describe('using onDelete="REPARENT" (default)', () => {
       it('should remove leaf nodes', async () => {
-        await norway.remove();
+        await norway.deleteOne();
 
         const locations = await Location.find({});
         const pathObject = locationsToPathObject(locations);
@@ -278,7 +325,7 @@ describe('mpath plugin', () => {
       });
 
       it('should reparent when new parent is defined', async () => {
-        await sweden.remove();
+        await sweden.deleteOne();
 
         const locations = await Location.find({});
         const pathObject = locationsToPathObject(locations);
@@ -292,8 +339,21 @@ describe('mpath plugin', () => {
         });
       });
 
+      it.skipIf(!hasRemove)('should reparent on remove()', async () => {
+        await removeDoc(sweden);
+
+        const locations = await Location.find({});
+        locationsToPathObject(locations).should.eql({
+          Africa: 'af',
+          Europe: 'eu',
+          Norway: 'eu#no',
+          Stockholm: 'eu#sthlm',
+          Skansen: 'eu#sthlm#skansen',
+        });
+      });
+
       it('should reparent when new parent is undefined', async () => {
-        await europe.remove();
+        await europe.deleteOne();
 
         const locations = await Location.find({});
         const pathObject = locationsToPathObject(locations);
@@ -309,39 +369,39 @@ describe('mpath plugin', () => {
     });
 
     describe('using onDelete="DELETE"', () => {
-      before(async () => {
+      beforeAll(async () => {
         // re-setup schema, model, database
         await mongoose.connection.close();
 
-        LocationSchema = new mongoose.Schema({ _id: String, name: String });
-        LocationSchema.plugin(MpathPlugin, {
-          modelName: 'Location',
-          idType: String,
-          pathSeparator: '#',
-          onDelete: 'DELETE', // <- updated plugin option
+        LocationSchema = createLocationSchema('DELETE');
+
+        await mongoose.connect('mongodb://localhost:27017/mongoose-path-tree', {
+          connectTimeoutMS: 3000,
         });
 
-        dbConnection = await mongoose.connect(
-          'mongodb://localhost:27017/mongoose-path-tree',
-          {
-            connectTimeoutMS: 3000,
-            keepAlive: true,
-          }
-        );
-
-        try {
-          Location = mongoose.model('Location', LocationSchema);
-        } catch (ex) {
-          mongoose.connection.deleteModel('Location');
-          Location = mongoose.model('Location', LocationSchema);
-        }
+        mongoose.connection.deleteModel('Location');
+        Location = mongoose.model<
+          LocationAttrs & MpathFields<string>,
+          LocationModel
+        >('Location', LocationSchema);
       });
 
       beforeEach(async () => await createLocations());
       afterEach(async () => await Location.deleteMany({}));
 
+      it.skipIf(!hasRemove)('should delete children on remove()', async () => {
+        await removeDoc(sweden);
+
+        const locations = await Location.find({});
+        locationsToPathObject(locations).should.eql({
+          Africa: 'af',
+          Europe: 'eu',
+          Norway: 'eu#no',
+        });
+      });
+
       it('should delete itself and all children', async () => {
-        await sweden.remove();
+        await sweden.deleteOne();
 
         const locations = await Location.find({});
         const pathObject = locationsToPathObject(locations);
@@ -553,7 +613,7 @@ describe('mpath plugin', () => {
       const fields = 'name';
       const options = { lean: true };
 
-      const expectedParents = [
+      const expectedParents: [LocationDoc, object | null][] = [
         [europe, null],
         [norway, { _id: 'eu', name: 'Europe' }],
         [sweden, { _id: 'eu', name: 'Europe' }],
@@ -562,20 +622,15 @@ describe('mpath plugin', () => {
         [africa, null],
       ];
 
-      Async.forEachSeries(expectedParents, (arr, asyncDone) => {
-        const child = arr[0];
-        const expectedParent = arr[1];
-
-        child
-          .getParent(fields, options, (error, parent) => {
-            if (null === expectedParent) {
-              should.not.exist(parent);
-            } else {
-              parent.should.eql(expectedParent);
-            }
-          })
-          .then(() => asyncDone());
-      });
+      for (const [child, expectedParent] of expectedParents) {
+        const parent = await child.getParent(fields, options);
+        if (null === expectedParent) {
+          should.not.exist(parent);
+        } else {
+          should.exist(parent);
+          parent?.should.eql(expectedParent);
+        }
+      }
     });
   });
 
@@ -595,9 +650,9 @@ describe('mpath plugin', () => {
       });
       await gothenburg.save();
 
-      skansen.parent = gothenburg;
+      skansen.parent = gothenburg._id;
       await skansen.save();
-      skansen = await Location.findOne({ _id: 'skansen' });
+      skansen = await Location.findOne({ _id: 'skansen' }).orFail();
 
       ancestors = await skansen.getAncestors();
       ancestors
@@ -606,9 +661,10 @@ describe('mpath plugin', () => {
     });
 
     it('using default params (idType = ObjectID)', async () => {
-      const ObjectIdSchema = new mongoose.Schema({ name: String });
-      ObjectIdSchema.plugin(MpathPlugin, { modelName: 'ObjectIdModel' });
-      const ObjectIdModel = mongoose.model('ObjectIdModel', ObjectIdSchema);
+      const ObjectIdModel = createModel<{ name: string }>(
+        { name: String },
+        { modelName: 'ObjectIdModel' }
+      );
 
       const alpha = new ObjectIdModel({ name: 'Alpha' });
       const beta = new ObjectIdModel({ name: 'Beta', parent: alpha });
@@ -624,9 +680,9 @@ describe('mpath plugin', () => {
       // after parent change
       const delta = new ObjectIdModel({ name: 'Delta' });
       await delta.save();
-      beta.parent = delta;
+      beta.parent = delta._id;
       await beta.save();
-      gamma = await ObjectIdModel.findOne({ name: 'Gamma' });
+      gamma = await ObjectIdModel.findOne({ name: 'Gamma' }).orFail();
 
       ancestors = await gamma.getAncestors();
       ancestors.map((l) => l.name).should.eql(['Delta', 'Beta']);
@@ -735,7 +791,7 @@ describe('mpath plugin', () => {
       ];
 
       const locationTree = await Location.getChildrenTree();
-      locationTree.should.containSubset(expectedTree);
+      expect(locationTree).toMatchObject(expectedTree);
     });
 
     it('static method - args', async () => {
@@ -1039,17 +1095,125 @@ describe('mpath plugin', () => {
 
   describe('find() using populate()', () => {
     it('should populate', async () => {
-      const sthlm = await Location.findOne({ name: 'Stockholm' }).populate(
-        'parent'
-      );
+      const sthlm = await Location.findOne({ name: 'Stockholm' })
+        .populate<{ parent: LocationDoc }>('parent')
+        .orFail();
       sthlm.name.should.eql('Stockholm');
       sthlm.parent.name.should.eql('Sweden');
     });
   });
 
+  describe('regressions', () => {
+    it('should reject a missing parent', async () => {
+      const orphan = new Location({ _id: 'orphan', parent: 'nope' });
+      await expect(orphan.save()).rejects.toThrow(/parent "nope" not found/);
+    });
+
+    it('should reject a parent without path (saved before the plugin)', async () => {
+      // insertMany() does not run save middleware, so the plugin sets no path
+      await Location.insertMany([{ _id: 'legacy', name: 'Legacy' }]);
+      const kid = new Location({ _id: 'kid', name: 'Kid', parent: 'legacy' });
+      await expect(kid.save()).rejects.toThrow(/parent "legacy" has no path/);
+    });
+
+    it('the "Existing data" migration in the README assigns all paths', async () => {
+      await Location.deleteMany({});
+      // children before parents, as in an unordered import
+      await Location.insertMany([
+        { _id: 'c', name: 'C', parent: 'b' },
+        { _id: 'b', name: 'B', parent: 'a' },
+        { _id: 'a', name: 'A' },
+      ]);
+
+      // keep in sync with README.md
+      let pending = await Location.find({ path: { $exists: false } });
+      while (pending.length > 0) {
+        const saved = new Set();
+        for (const doc of pending) {
+          const parentDone =
+            !doc.parent ||
+            !pending.some((p) => String(p._id) === String(doc.parent));
+          if (parentDone) {
+            doc.markModified('parent');
+            await doc.save();
+            saved.add(doc);
+          }
+        }
+        if (saved.size === 0) throw new Error('cycle in parent references');
+        pending = pending.filter((doc) => !saved.has(doc));
+      }
+
+      locationsToPathObject(await Location.find({})).should.eql({
+        A: 'a',
+        B: 'a#b',
+        C: 'a#b#c',
+      });
+    });
+
+    it('getChildrenTree() supports exclusion projections', async () => {
+      for (const fields of ['-name', { name: 0 }, '-name -path -parent']) {
+        const tree = await europe.getChildrenTree({ fields });
+        tree.map((n) => n.id).should.eql(['no', 'se']);
+        should.not.exist(tree[0].name);
+        tree[1].children[0].path.should.equal('eu#se#sthlm');
+      }
+    });
+
+    it('should reject moving a node under itself or a descendant', async () => {
+      europe.parent = skansen._id;
+      await expect(europe.save()).rejects.toThrow(/cannot be its own parent/);
+
+      sweden.parent = sweden._id;
+      await expect(sweden.save()).rejects.toThrow(/cannot be its own parent/);
+
+      const locations = await Location.find({});
+      should.equal(
+        locations.find((l) => l.name === 'Skansen')?.path,
+        'eu#se#sthlm#skansen'
+      );
+    });
+
+    it('getChildrenTree() on a document works without args', async () => {
+      const tree = await sweden.getChildrenTree();
+      tree.map((n) => n.name).should.eql(['Stockholm']);
+    });
+
+    it('getChildrenTree() does not mutate caller args', async () => {
+      const args = { filters: {}, options: { sort: { name: 1 } } };
+      await Location.getChildrenTree(args);
+      args.should.eql({ filters: {}, options: { sort: { name: 1 } } });
+    });
+
+    it('query methods do not mutate caller conditions', async () => {
+      const conditions = { name: { $exists: true } };
+      await europe.getImmediateChildren(conditions);
+      await europe.getAllChildren(conditions);
+      await skansen.getAncestors(conditions);
+      conditions.should.eql({ name: { $exists: true } });
+    });
+
+    it('should escape regex characters in the path separator', async () => {
+      const Pipe = createModel<LocationAttrs, string>(
+        { _id: String, name: String },
+        { modelName: 'PipeLocation', idType: String, pathSeparator: '|' }
+      );
+      await Pipe.deleteMany({});
+
+      const root = await new Pipe({ _id: 'r', name: 'root' }).save();
+      await new Pipe({ _id: 'c', name: 'child', parent: root }).save();
+      await new Pipe({ _id: 'x', name: 'other root' }).save();
+
+      const tree = await root.getChildrenTree();
+      tree.map((n) => n.name).should.eql(['child']);
+
+      const children = await root.getAllChildren();
+      children.map((n) => n.name).should.eql(['child']);
+    });
+  });
+
   describe('util', () => {
-    it('should get level', function () {
-      let level;
+    it('should get level', () => {
+      let level: number;
 
       level = MpathPlugin.util.getLevelByPathAndSeparator('', '#');
       level.should.equal(1);
@@ -1211,12 +1375,21 @@ describe('mpath plugin', () => {
     });
 
     it('should mongoSortToLodashSort', () => {
-      const testsValues = [
+      const testsValues: [
+        Parameters<typeof MpathPlugin.util.mongoSortToLodashSort>[0],
+        object,
+      ][] = [
         [{}, { keys: [], orders: [] }],
         [{ name: 1 }, { keys: ['name'], orders: ['asc'] }],
         [{ name: -1 }, { keys: ['name'], orders: ['desc'] }],
         [
           { name: 1, title: -1 },
+          { keys: ['name', 'title'], orders: ['asc', 'desc'] },
+        ],
+        [{ name: 'desc' }, { keys: ['name'], orders: ['desc'] }],
+        ['name', { keys: ['name'], orders: ['asc'] }],
+        [
+          ' name  -title ',
           { keys: ['name', 'title'], orders: ['asc', 'desc'] },
         ],
       ];

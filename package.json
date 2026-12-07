@@ -3,55 +3,71 @@
   "version": "3.0.2",
   "description": "Mongoose plugin for tree hierarchy using the materialized path pattern.",
   "engines": {
-    "node": ">=0.14.0"
+    "node": ">=22.12.0"
   },
   "keywords": [
     "mongoose",
-    "materialized",
-    "path",
+    "mongoose-plugin",
+    "materialized-path",
     "tree",
-    "mongodb"
+    "hierarchy",
+    "mongodb",
+    "typescript"
   ],
-  "author": "Viktor Persson",
+  "author": {
+    "name": "Viktor Persson",
+    "url": "https://github.com/vikpe"
+  },
+  "contributors": [
+    {
+      "name": "maku85",
+      "url": "https://github.com/maku85"
+    }
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/vikpe/mongoose-mpath.git"
+    "url": "git+https://github.com/maku85/mongoose-mpath.git"
   },
   "bugs": {
-    "url": "https://github.com/vikpe/mongoose-mpath/issues"
+    "url": "https://github.com/maku85/mongoose-mpath/issues"
   },
-  "homepage": "https://github.com/vikpe/mongoose-mpath",
+  "homepage": "https://github.com/maku85/mongoose-mpath",
   "scripts": {
-    "test": "nyc --source-map --produce-source-map mocha --require @babel/register --timeout 8000 --exit",
-    "test:watch": "nyc --source-map --produce-source-map mocha --require @babel/register -w",
-    "coverage": "nyc report --reporter=text-lcov > lcov.info",
-    "prettier": "prettier --write \"{lib,test}/**/*.js\""
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "pnpm build",
+    "test": "vitest run --coverage --typecheck",
+    "test:watch": "vitest --typecheck",
+    "typecheck": "tsc",
+    "lint": "biome check .",
+    "format": "biome check --write ."
   },
-  "main": "index.js",
+  "main": "dist/mpath.js",
+  "types": "dist/mpath.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/mpath.d.ts",
+      "default": "./dist/mpath.js"
+    },
+    "./package.json": "./package.json"
+  },
   "dependencies": {
-    "lodash": "^4.17.21",
-    "mongoose": "^6.8.2",
-    "stream-worker": "^2.0.2"
+    "lodash": "^4.17.21"
   },
   "devDependencies": {
-    "@babel/cli": "^7.20.7",
-    "@babel/core": "^7.20.7",
-    "@babel/node": "^7.20.7",
-    "@babel/polyfill": "^7.12.1",
-    "@babel/preset-env": "^7.20.2",
-    "@babel/register": "^7.18.9",
-    "async": "^3.2.4",
-    "babel-eslint": "^10.1.0",
-    "babel-loader": "^9.1.0",
-    "chai": "^4.3.7",
-    "chai-subset": "^1.6.0",
-    "mkdirp": "^1.0.4",
-    "mocha": "^10.2.0",
-    "nyc": "^15.1.0",
-    "prettier": "^2.8.1",
-    "shortid": "^2.2.16",
-    "sinon": "^7.5.0",
-    "sinon-mongoose": "^2.3.0"
-  }
+    "@biomejs/biome": "^2.6.10",
+    "@types/lodash": "^4.17.28",
+    "@types/node": "^22.20.7",
+    "@vitest/coverage-v8": "^5.1.2",
+    "mongoose": "^9.13.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "mongoose": ">=6 <10"
+  },
+  "files": [
+    "dist"
+  ],
+  "packageManager": "pnpm@11.9.0"
 }

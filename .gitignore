@@ -1,6 +1,18 @@
-.idea/
-.nyc_output/
+# dependencies
 node_modules/
-!coverage/.gitkeep
+
+# build output and `pnpm pack` tarballs
+dist/
+*.tgz
+*.tsbuildinfo
+
+# test coverage
+coverage/
+
+# logs
+*.log
+
+# editors and OS
+.idea/
+.vscode/
 .DS_Store
-lcov.info

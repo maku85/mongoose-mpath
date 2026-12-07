@@ -1,0 +1,43 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Schema, plugin options and the smallest code that shows the problem.
+      render: javascript
+    validations:
+      required: true
+  - type: input
+    id: mpath-version
+    attributes:
+      label: mongoose-mpath version
+      placeholder: 4.0.0
+    validations:
+      required: true
+  - type: input
+    id: mongoose-version
+    attributes:
+      label: Mongoose version
+      placeholder: 9.13.2
+    validations:
+      required: true
+  - type: input
+    id: mongodb-version
+    attributes:
+      label: MongoDB version
+      placeholder: "7.0"
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      placeholder: "22.12.0"
