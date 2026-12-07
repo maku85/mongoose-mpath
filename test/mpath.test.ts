@@ -911,14 +911,12 @@ describe('mpath plugin', () => {
       it('document method', async () => {
         const args = { fields: { _id: 1, name: 1 }, options: { lean: false } };
 
-        return sweden.getChildrenTree(args).then((tree) => {
-          tree[0].name.should.eql('Stockholm');
-          tree[0].children[0].name.should.eql('Skansen');
+        const tree = await sweden.getChildrenTree(args);
+        tree[0].name.should.eql('Stockholm');
+        tree[0].children[0].name.should.eql('Skansen');
 
-          tree[0].getChildrenTree(args).then((subtree) => {
-            subtree[0].name.should.eql('Skansen');
-          });
-        });
+        const subtree = await tree[0].getChildrenTree(args);
+        subtree[0].name.should.eql('Skansen');
       });
 
       it('static method', async () => {
