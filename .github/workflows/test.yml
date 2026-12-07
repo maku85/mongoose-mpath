@@ -3,59 +3,52 @@ name: test
 on:
   push:
     branches:
-    - master
+      - master
   pull_request:
     branches:
-    - master
+      - master
+
+permissions:
+  contents: read
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
 
     services:
       mongodb:
-        image: mongo:4
+        image: mongo:${{ matrix.mongodb-version }}
         ports:
           - 27017:27017
 
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [14.x, 16.x, 18.x]
+        include:
+          # every supported Node.js with the latest Mongoose
+          - { node-version: 22.x, mongoose-version: 9, mongodb-version: "8" }
+          - { node-version: 24.x, mongoose-version: 9, mongodb-version: "8" }
+          - { node-version: 26.x, mongoose-version: 9, mongodb-version: "8" }
+          # every supported Mongoose, on a MongoDB its driver supports
+          - { node-version: 22.x, mongoose-version: 6, mongodb-version: "6.0" }
+          - { node-version: 22.x, mongoose-version: 7, mongodb-version: "7.0" }
+          - { node-version: 22.x, mongoose-version: 8, mongodb-version: "8.0" }
+          # oldest MongoDB supported (the plugin needs 4.2, the Mongoose 9 driver 4.4)
+          - { node-version: 22.x, mongoose-version: 6, mongodb-version: "4.2" }
+          - { node-version: 22.x, mongoose-version: 9, mongodb-version: "4.4" }
+          # newest MongoDB
+          - { node-version: 22.x, mongoose-version: 9, mongodb-version: "9" }
 
     steps:
-      - uses: actions/checkout@v3
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
-
-      - name: Cache node modules
-        uses: actions/cache@v3
-        env:
-          cache-name: cache-node-modules
-        with:
-          path: ~/.npm
-          key: ${{ matrix.os }}-build-${{ env.cache-name }}-${{ hashFiles('**/package-lock.json') }}
-          restore-keys: |
-            ${{ matrix.os }}-build-${{ env.cache-name }}-
-            ${{ matrix.os }}-build-
-            ${{ matrix.os }}-
-      - name: Install Dependencies
-        run: npm install
-
-      - name: Run tests
-        run: npm run test
-
-      - name: Create coverage report
-        run: npm run coverage
-
-      - name: Install CodeCov
-        run: npm install -g codecov
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          file: lcov.info
-          name: ${{ matrix.os }}, node ${{ matrix.node-version }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm add -D mongoose@${{ matrix.mongoose-version }}
+      - run: pnpm typecheck
+      - run: pnpm test
