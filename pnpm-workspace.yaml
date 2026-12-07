@@ -1,0 +1,2 @@
+# supply chain: skip versions published less than a day ago (compromised releases are usually pulled within hours)
+minimumReleaseAge: 1440
