@@ -15,12 +15,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
-    services:
-      mongodb:
-        image: mongo:${{ matrix.mongodb-version }}
-        ports:
-          - 27017:27017
-
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +35,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # a single-node replica set for the transaction tests: a service container cannot pass --replSet
+      - name: Start MongoDB
+        run: |
+          docker run -d --name mongodb -p 27017:27017 mongo:${{ matrix.mongodb-version }} --replSet rs0
+          # mongosh from MongoDB 6, the legacy mongo shell before
+          shell=$(docker exec mongodb sh -c 'command -v mongosh || command -v mongo')
+          for i in $(seq 1 30); do
+            docker exec mongodb "$shell" --quiet --eval 'db.adminCommand({ ping: 1 })' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec mongodb "$shell" --quiet --eval 'rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "localhost:27017" }] })'
+          docker exec mongodb "$shell" --quiet --eval 'for (let i = 0; i < 100 && !db.adminCommand({ isMaster: 1 }).ismaster; i++) sleep(100); if (!db.adminCommand({ isMaster: 1 }).ismaster) quit(1)'
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
