@@ -72,6 +72,15 @@ describe('types', () => {
     expectTypeOf(tree[0].getParent).toBeFunction();
   });
 
+  it('the model has verifyPaths and rebuildPaths', async () => {
+    const mismatches = await LocationModel.verifyPaths();
+    expectTypeOf(mismatches[0]._id).toEqualTypeOf<Types.ObjectId>();
+    expectTypeOf(mismatches[0].expectedPath).toEqualTypeOf<string | null>();
+    expectTypeOf(LocationModel.rebuildPaths()).toEqualTypeOf(
+      LocationModel.verifyPaths()
+    );
+  });
+
   it('supports string ids', () => {
     interface Tag {
       _id: string;

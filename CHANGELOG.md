@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `Model.verifyPaths()` lists the documents whose `path` does not match their `parent` chain.
+- `Model.rebuildPaths()` recomputes those paths from the `parent` references with `$graphLookup`. It replaces the
+  migration loop previously documented under "Existing data".
+
+### Changed
+
+- `getChildrenTree()` filters `minLevel` and `maxLevel` in the query instead of loading the whole tree and filtering it
+  in memory. `options.limit` and `options.skip` now apply after the level filter, and documents without `path` (e.g.
+  written by `insertMany()`) are no longer returned when a level is set. `maxLevel` has no default cap (was 9999).
+- The descendants of a moved document are updated in a `post('save')` hook instead of `pre('save')`. A `post('save')`
+  hook of yours registered before `schema.plugin(mpathPlugin)` runs before them and sees the old descendant paths;
+  register it after the plugin to see the new ones. The promise of `save()` still resolves after every update.
+
+### Fixed
+
+- A `save()` that moved a node and then failed (e.g. on a duplicate key) left its descendants with the new path. The
+  descendants are now updated only after the node is written.
+- Moving a document loaded without its `path` (e.g. `findById(id, 'name')`) did not move its descendants. The old path is
+  now read from the database, in the same query that reads the parent.
+- Inside a transaction, a child of a parent created in the same transaction failed with `parent not found`, and the
+  descendants of a moved document were updated outside the transaction. The hooks now use the document's session.
+- Saving a moved document again after its transaction was aborted left the document with its old path.
+
 ## [4.0.0](https://github.com/maku85/mongoose-mpath/releases/tag/v4.0.0) - 2026-12-07
 
 ### Added

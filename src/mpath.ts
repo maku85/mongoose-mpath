@@ -118,6 +118,35 @@ function mpathPlugin(
     $regex: `^${escapeRegex(path + pathSeparator)}`,
   });
 
+  // matches the paths below rootPath (every path when null) with a level in [min, max];
+  // null when no level can match
+  const levelRegex = (rootPath: string | null, min: number, max?: number) => {
+    const sep = escapeRegex(pathSeparator);
+    const segment = `(?:(?!${sep}).)+`;
+    // the start of the regex matches the root's descendants at its first level, or any root
+    const start =
+      rootPath === null
+        ? segment
+        : `${escapeRegex(rootPath + pathSeparator)}${segment}`;
+    const base =
+      rootPath === null
+        ? 1
+        : mpathUtil.getLevelByPathAndSeparator(rootPath, pathSeparator) + 1;
+    const from = Math.max(Math.ceil(min) - base, 0);
+    // no upper bound past the regex quantifier limit (65535): no path is that deep
+    const to = max && max - base < 65535 ? Math.floor(max) - base : '';
+
+    if (from > 65535 || (to !== '' && to < from)) {
+      return null;
+    }
+
+    // 's': '.' must also match a newline inside an id
+    return {
+      $regex: `^${start}(?:${sep}${segment}){${from},${to}}$`,
+      $options: 's',
+    };
+  };
+
   schema.add({
     parent: {
       index: true,
@@ -136,20 +165,39 @@ function mpathPlugin(
   });
 
   schema.pre('save', async function preSave(this: MpathDoc) {
-    const hasModifiedParent = this.isModified('parent');
+    // a value left by a save that failed must not drive this one
+    delete this.$locals.mpathOldPath;
 
-    if (!this.isNew && !hasModifiedParent) {
+    // 'path' too: a failed save may have set it, then the parent was set back
+    if (!this.isNew && !this.isModified('parent') && !this.isModified('path')) {
       return;
     }
 
-    const oldPath = this.path;
+    // inside a transaction the hooks must read and write through its session
+    const session = this.$session() ?? undefined;
+
     const ownId = String(this._id);
     let newPath = ownId;
 
+    // the stored path, not this.path: it can be unselected or set by a save that failed
+    // already cast by Mongoose to the schema's id type
+    const ids = [
+      ...(this.parent ? [this.parent] : []),
+      ...(this.isNew ? [] : [this._id]),
+    ] as Types.ObjectId[];
+    const stored =
+      ids.length > 0
+        ? await this.collection
+            .find({ _id: { $in: ids } }, { projection: { path: 1 }, session })
+            .toArray()
+        : [];
+    const oldPath = this.isNew
+      ? undefined
+      : stored.find((doc) => String(doc._id) === ownId)?.path;
+
     if (this.parent) {
-      const parentDoc = await this.collection.findOne(
-        { _id: this.parent },
-        { projection: { path: 1 } }
+      const parentDoc = stored.find(
+        (doc) => String(doc._id) === String(this.parent)
       );
 
       if (!parentDoc) {
@@ -172,27 +220,42 @@ function mpathPlugin(
     }
 
     this.path = newPath;
+    // after an aborted transaction this.path can already equal newPath while the database does not
+    this.markModified('path');
 
-    if (!this.isNew && oldPath && oldPath !== newPath) {
+    this.$locals.mpathOldPath = oldPath;
+  });
+
+  // after the write: a save that fails must not leave the descendants already moved
+  schema.post('save', async function postSave(this: MpathDoc) {
+    const oldPath = this.$locals.mpathOldPath as string | undefined;
+    const newPath = this.path;
+    delete this.$locals.mpathOldPath;
+
+    if (oldPath && newPath && oldPath !== newPath) {
       // rewrite the path prefix of all descendants in one server-side update
-      await this.collection.updateMany({ path: descendantsRegex(oldPath) }, [
-        {
-          $set: {
-            path: {
-              $concat: [
-                newPath,
-                {
-                  $substrCP: [
-                    '$path',
-                    [...oldPath].length,
-                    { $strLenCP: '$path' },
-                  ],
-                },
-              ],
+      await this.collection.updateMany(
+        { path: descendantsRegex(oldPath) },
+        [
+          {
+            $set: {
+              path: {
+                $concat: [
+                  newPath,
+                  {
+                    $substrCP: [
+                      '$path',
+                      [...oldPath].length,
+                      { $strLenCP: '$path' },
+                    ],
+                  },
+                ],
+              },
             },
           },
-        },
-      ]);
+        ],
+        { session: this.$session() ?? undefined }
+      );
     }
   });
 
@@ -201,19 +264,26 @@ function mpathPlugin(
       return;
     }
 
+    const session = this.$session() ?? undefined;
+
     if ('DELETE' === onDelete) {
-      await this.collection.deleteMany({ path: descendantsRegex(this.path) });
+      await this.collection.deleteMany(
+        { path: descendantsRegex(this.path) },
+        { session }
+      );
       return;
     }
 
     // 'REPARENT': children move to the deleted node's parent, their save hook fixes the subtree
     const children = this.constructor
       .find({ parent: this._id })
+      .session(session ?? null)
       .cursor() as AsyncIterable<MpathDoc>;
 
     for await (const child of children) {
       child.parent = this.parent;
-      await child.save();
+      // explicit: before Mongoose 8, documents from a cursor do not carry its session
+      await child.save({ session });
     }
   }
 
@@ -299,13 +369,26 @@ function mpathPlugin(
     args?: mpathPlugin.MpathTreeArgs<unknown> & { rootDoc?: MpathDoc }
   ) {
     const minLevel = args?.minLevel || 1;
-    const maxLevel = args?.maxLevel || 9999;
     const filters: Conditions = { ...args?.filters };
     const options: QueryOptions = { ...args?.options };
     let fields = args?.fields || null;
 
-    if (args?.rootDoc) {
-      filters.path = descendantsRegex(args.rootDoc.path ?? '');
+    // the levels are filtered by the query, on the 'path' index keys
+    const rootPath = args?.rootDoc ? (args.rootDoc.path ?? '') : null;
+    const levelFilter = levelRegex(rootPath, minLevel, args?.maxLevel);
+
+    if (!levelFilter) {
+      return Promise.resolve([]);
+    }
+
+    if (rootPath !== null) {
+      filters.path = levelFilter;
+    } else if (minLevel > 1 || args?.maxLevel) {
+      // $and keeps a 'path' condition of the caller
+      filters.$and = [
+        ...((filters.$and as unknown[]) ?? []),
+        { path: levelFilter },
+      ];
     }
 
     // the tree is built from 'path' and 'parent': the projection must return them
@@ -330,17 +413,110 @@ function mpathPlugin(
     return this.find(filters, fields, options)
       .populate(args?.populate || '')
       .then((result) =>
-        (result as unknown as (TreeInput & { path: string })[]).filter(
-          (node) => {
-            const level = mpathUtil.getLevelByPathAndSeparator(
-              node.path,
-              pathSeparator
-            );
-            return level >= minLevel && level <= maxLevel;
-          }
-        )
-      )
-      .then((result) => mpathUtil.listToTree(result, postSort));
+        mpathUtil.listToTree(result as unknown as TreeInput[], postSort)
+      );
+  };
+
+  // 'path' is a cache of the parent chain: recompute it from 'parent', the source of truth
+  async function* pathMismatches(model: Model<unknown>) {
+    const cursor = model
+      .aggregate([
+        { $project: { parent: 1, path: 1 } },
+        {
+          $graphLookup: {
+            from: model.collection.collectionName,
+            startWith: '$parent',
+            connectFromField: 'parent',
+            connectToField: '_id',
+            as: 'ancestors',
+            depthField: 'depth',
+          },
+        },
+        {
+          $project: {
+            parent: 1,
+            path: 1,
+            'ancestors._id': 1,
+            'ancestors.parent': 1,
+            'ancestors.depth': 1,
+          },
+        },
+      ])
+      .cursor() as AsyncIterable<{
+      _id: unknown;
+      parent?: unknown;
+      path?: string;
+      ancestors: { _id: unknown; parent?: unknown; depth: number }[];
+    }>;
+
+    for await (const doc of cursor) {
+      // walk up from the parent; like save(), a falsy parent ('', 0, null) ends the chain at a root
+      const byDepth = doc.ancestors.sort((a, b) => a.depth - b.depth);
+      const chain = [];
+      let next = doc.parent;
+      for (const ancestor of byDepth) {
+        if (!next) {
+          break;
+        }
+        chain.push(ancestor);
+        next = ancestor.parent;
+      }
+      // a missing parent or a cycle leaves the chain still pointing at a parent
+      const broken = Boolean(next);
+      const expectedPath = broken
+        ? null
+        : [...chain.reverse().map((a) => String(a._id)), String(doc._id)].join(
+            pathSeparator
+          );
+
+      if (expectedPath !== doc.path) {
+        yield { _id: doc._id, path: doc.path ?? null, expectedPath };
+      }
+    }
+  }
+
+  schema.statics.verifyPaths = async function verifyPaths(
+    this: Model<unknown>
+  ) {
+    const mismatches = [];
+    for await (const mismatch of pathMismatches(this)) {
+      mismatches.push(mismatch);
+    }
+    return mismatches;
+  };
+
+  schema.statics.rebuildPaths = async function rebuildPaths(
+    this: Model<unknown>
+  ) {
+    const unrepairable = [];
+    // the driver's type, from the collection: Mongoose 6 does not export it
+    let ops: Parameters<typeof this.collection.bulkWrite>[0][number][] = [];
+
+    for await (const mismatch of pathMismatches(this)) {
+      if (mismatch.expectedPath === null) {
+        unrepairable.push(mismatch);
+        continue;
+      }
+
+      ops.push({
+        updateOne: {
+          // skip a document moved since it was read: its save already set the path
+          filter: { _id: mismatch._id as Types.ObjectId, path: mismatch.path },
+          update: { $set: { path: mismatch.expectedPath } },
+        },
+      });
+
+      if (ops.length === 1000) {
+        await this.collection.bulkWrite(ops);
+        ops = [];
+      }
+    }
+
+    if (ops.length > 0) {
+      await this.collection.bulkWrite(ops);
+    }
+
+    return unrepairable;
   };
 
   schema.methods.getChildrenTree = function getChildrenTree(
@@ -402,7 +578,7 @@ declare namespace mpathPlugin {
     populate?: string;
     /** Minimum level to include. Default 1. */
     minLevel?: number;
-    /** Maximum level to include. Default 9999. */
+    /** Maximum level to include. Default: no limit. */
     maxLevel?: number;
     /** Only the descendants of this document (static method only). */
     rootDoc?: MpathDocument<T, TId>;
@@ -439,6 +615,22 @@ declare namespace mpathPlugin {
     getChildrenTree(
       args?: MpathTreeArgs<T, TId>
     ): Promise<MpathTree<MpathDocument<T, TId>>>;
+    /** Documents whose `path` does not match their `parent` chain. Changes nothing. */
+    verifyPaths(): Promise<PathMismatch<TId>[]>;
+    /**
+     * Rewrites every `path` that does not match its `parent` chain.
+     * Returns the documents it cannot repair: a missing parent or a cycle.
+     */
+    rebuildPaths(): Promise<PathMismatch<TId>[]>;
+  }
+
+  /** A document whose stored `path` differs from the one computed from its `parent` chain. */
+  interface PathMismatch<TId = Types.ObjectId> {
+    _id: TId;
+    /** The stored path, null when missing. */
+    path: string | null;
+    /** The path computed from the parents, null when the chain has a missing parent or a cycle. */
+    expectedPath: string | null;
   }
 
   /** Model type of a schema using the plugin. */
