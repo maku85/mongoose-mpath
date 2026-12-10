@@ -93,6 +93,35 @@ const hasRemove = 'remove' in mongoose.Model.prototype;
 const removeDoc = (doc: object) =>
   (doc as { remove(): Promise<unknown> }).remove();
 
+// transactions need a replica set: skipped on a standalone server, except in CI where one must run
+const skipWithoutReplicaSet = async (ctx: { skip(): void }) => {
+  const db = mongoose.connection.db as NonNullable<
+    typeof mongoose.connection.db
+  >;
+  const hello = await db.admin().command({ isMaster: 1 });
+  if (!hello.setName) {
+    if (process.env.CI) {
+      throw new Error('the CI must run MongoDB as a replica set');
+    }
+    ctx.skip();
+  }
+};
+
+class AbortTransaction extends Error {}
+
+// runs fn in a transaction, then aborts it
+const abortedTransaction = (
+  fn: (session: mongoose.ClientSession) => Promise<unknown>
+) =>
+  mongoose.connection
+    .transaction(async (session) => {
+      await fn(session);
+      throw new AbortTransaction();
+    })
+    .catch((error) => {
+      if (!(error instanceof AbortTransaction)) throw error;
+    });
+
 describe('mpath plugin', () => {
   // Utils
   const locationsToPathObject = (locations: LocationDoc[]): object =>
@@ -147,9 +176,12 @@ describe('mpath plugin', () => {
 
   // Set up the fixture
   beforeAll(async () => {
-    await mongoose.connect('mongodb://localhost:27017/mongoose-path-tree', {
-      connectTimeoutMS: 3000,
-    });
+    await mongoose.connect(
+      process.env.MONGODB_URI ?? 'mongodb://localhost:27017/mongoose-path-tree',
+      {
+        connectTimeoutMS: 3000,
+      }
+    );
 
     Location = mongoose.model<
       LocationAttrs & MpathFields<string>,
@@ -375,9 +407,13 @@ describe('mpath plugin', () => {
 
         LocationSchema = createLocationSchema('DELETE');
 
-        await mongoose.connect('mongodb://localhost:27017/mongoose-path-tree', {
-          connectTimeoutMS: 3000,
-        });
+        await mongoose.connect(
+          process.env.MONGODB_URI ??
+            'mongodb://localhost:27017/mongoose-path-tree',
+          {
+            connectTimeoutMS: 3000,
+          }
+        );
 
         mongoose.connection.deleteModel('Location');
         Location = mongoose.model<
@@ -1114,7 +1150,7 @@ describe('mpath plugin', () => {
       await expect(kid.save()).rejects.toThrow(/parent "legacy" has no path/);
     });
 
-    it('the "Existing data" migration in the README assigns all paths', async () => {
+    it('rebuildPaths() assigns the paths of documents written without the plugin', async () => {
       await Location.deleteMany({});
       // children before parents, as in an unordered import
       await Location.insertMany([
@@ -1123,29 +1159,377 @@ describe('mpath plugin', () => {
         { _id: 'a', name: 'A' },
       ]);
 
-      // keep in sync with README.md
-      let pending = await Location.find({ path: { $exists: false } });
-      while (pending.length > 0) {
-        const saved = new Set();
-        for (const doc of pending) {
-          const parentDone =
-            !doc.parent ||
-            !pending.some((p) => String(p._id) === String(doc.parent));
-          if (parentDone) {
-            doc.markModified('parent');
-            await doc.save();
-            saved.add(doc);
-          }
-        }
-        if (saved.size === 0) throw new Error('cycle in parent references');
-        pending = pending.filter((doc) => !saved.has(doc));
-      }
+      (await Location.verifyPaths()).should.have.deep.members([
+        { _id: 'a', path: null, expectedPath: 'a' },
+        { _id: 'b', path: null, expectedPath: 'a#b' },
+        { _id: 'c', path: null, expectedPath: 'a#b#c' },
+      ]);
+
+      (await Location.rebuildPaths()).should.eql([]);
 
       locationsToPathObject(await Location.find({})).should.eql({
         A: 'a',
         B: 'a#b',
         C: 'a#b#c',
       });
+      (await Location.verifyPaths()).should.eql([]);
+    });
+
+    it('rebuildPaths() repairs paths changed behind the plugin', async () => {
+      // updateOne() does not run save middleware
+      await Location.updateOne({ _id: 'sthlm' }, { path: 'wrong' });
+      await Location.updateOne({ _id: 'se' }, { $unset: { path: 1 } });
+
+      (await Location.verifyPaths()).should.have.deep.members([
+        { _id: 'se', path: null, expectedPath: 'eu#se' },
+        { _id: 'sthlm', path: 'wrong', expectedPath: 'eu#se#sthlm' },
+      ]);
+
+      await Location.rebuildPaths();
+      (await Location.verifyPaths()).should.eql([]);
+    });
+
+    it('rebuildPaths() reports and leaves untouched a missing parent or a cycle', async () => {
+      await Location.insertMany([
+        { _id: 'orphan', name: 'Orphan', parent: 'nope' },
+        { _id: 'p', name: 'P', parent: 'q', path: 'old' },
+        { _id: 'q', name: 'Q', parent: 'p' },
+      ]);
+
+      const expected = [
+        { _id: 'orphan', path: null, expectedPath: null },
+        { _id: 'p', path: 'old', expectedPath: null },
+        { _id: 'q', path: null, expectedPath: null },
+      ];
+      (await Location.rebuildPaths()).should.have.deep.members(expected);
+      (await Location.verifyPaths()).should.have.deep.members(expected);
+    });
+
+    it('rebuildPaths() works with ObjectId ids', async () => {
+      const ObjectIdModel = createModel<{ name: string }>(
+        { name: String },
+        { modelName: 'RebuildObjectIdModel' }
+      );
+      await ObjectIdModel.deleteMany({});
+      const alpha = await new ObjectIdModel({ name: 'Alpha' }).save();
+      const beta = await new ObjectIdModel({
+        name: 'Beta',
+        parent: alpha,
+      }).save();
+      await ObjectIdModel.updateOne({ _id: beta._id }, { $unset: { path: 1 } });
+
+      await ObjectIdModel.rebuildPaths();
+      const rebuilt = await ObjectIdModel.findById(beta._id).orFail();
+      rebuilt.path.should.equal(`${alpha._id}#${beta._id}`);
+    });
+
+    it('a save that fails does not move the descendants', async () => {
+      const Unique = createModel<LocationAttrs, string>(
+        { _id: String, name: { type: String, unique: true } },
+        { modelName: 'UniqueLocation', idType: String }
+      );
+      await Unique.deleteMany({});
+      await Unique.syncIndexes();
+
+      const x = await new Unique({ _id: 'x', name: 'x' }).save();
+      const y = await new Unique({ _id: 'y', name: 'y' }).save();
+      const c = await new Unique({ _id: 'c', name: 'c', parent: x }).save();
+      await new Unique({ _id: 'g', name: 'g', parent: c }).save();
+
+      c.parent = y._id;
+      c.name = 'x'; // duplicate key: the write fails after the save middleware
+      await expect(c.save()).rejects.toThrow(/E11000/);
+
+      (await Unique.verifyPaths()).should.eql([]);
+      locationsToPathObject(await Unique.find({})).should.eql({
+        x: 'x',
+        y: 'y',
+        c: 'x#c',
+        g: 'x#c#g',
+      });
+    });
+
+    it('a save that fails, then succeeds with another parent, moves the descendants', async () => {
+      const Retry = createModel<LocationAttrs, string>(
+        { _id: String, name: { type: String, unique: true } },
+        { modelName: 'RetryLocation', idType: String }
+      );
+      await Retry.deleteMany({});
+      await Retry.syncIndexes();
+
+      const x = await new Retry({ _id: 'x', name: 'x' }).save();
+      const y = await new Retry({ _id: 'y', name: 'y' }).save();
+      const z = await new Retry({ _id: 'z', name: 'z' }).save();
+      const c = await new Retry({ _id: 'c', name: 'c', parent: x }).save();
+      await new Retry({ _id: 'g', name: 'g', parent: c }).save();
+
+      c.parent = y._id;
+      c.name = 'x';
+      await expect(c.save()).rejects.toThrow(/E11000/);
+
+      c.parent = z._id;
+      c.name = 'c';
+      await c.save();
+
+      (await Retry.verifyPaths()).should.eql([]);
+      locationsToPathObject(
+        await Retry.find({ _id: { $in: ['c', 'g'] } })
+      ).should.eql({ c: 'z#c', g: 'z#c#g' });
+    });
+
+    it('moving a document loaded without its path moves the descendants', async () => {
+      const se = await Location.findById('se', 'name').orFail();
+      se.parent = 'af';
+      await se.save();
+
+      (await Location.verifyPaths()).should.eql([]);
+      locationsToPathObject(await Location.find({})).should.include({
+        Sweden: 'af#se',
+        Stockholm: 'af#se#sthlm',
+        Skansen: 'af#se#sthlm#skansen',
+      });
+    });
+
+    it('verifyPaths() treats an empty parent as a root, like save()', async () => {
+      await new Location({ _id: 'empty', name: 'Empty', parent: '' }).save();
+      (await Location.verifyPaths()).should.eql([]);
+    });
+
+    it('moving a document twice in one transaction moves the descendants', async (ctx) => {
+      await skipWithoutReplicaSet(ctx);
+
+      await mongoose.connection.transaction(async (session) => {
+        const se = await Location.findById('se').session(session).orFail();
+        se.parent = 'af';
+        await se.save({ session });
+        se.parent = 'no';
+        await se.save({ session });
+      });
+
+      (await Location.verifyPaths()).should.eql([]);
+      locationsToPathObject(await Location.find({})).should.include({
+        Sweden: 'eu#no#se',
+        Skansen: 'eu#no#se#sthlm#skansen',
+      });
+    });
+
+    it('creates and reparents documents inside one transaction', async (ctx) => {
+      await skipWithoutReplicaSet(ctx);
+
+      // its own model: Location is left with onDelete 'DELETE' by an earlier block
+      const Tx = createModel<LocationAttrs, string>(
+        { _id: String, name: String },
+        { modelName: 'TxLocation', idType: String }
+      );
+      await Tx.deleteMany({});
+      await Tx.createCollection();
+
+      await mongoose.connection.transaction(async (session) => {
+        const asia = await new Tx({ _id: 'as', name: 'Asia' }).save({
+          session,
+        });
+        const japan = new Tx({ _id: 'jp', name: 'Japan', parent: asia });
+        await japan.save({ session });
+        await new Tx({ _id: 'tk', name: 'Tokyo', parent: japan }).save({
+          session,
+        });
+        await japan.deleteOne({ session });
+      });
+
+      (await Tx.verifyPaths()).should.eql([]);
+      locationsToPathObject(await Tx.find({})).should.eql({
+        Asia: 'as',
+        Tokyo: 'as#tk',
+      });
+    });
+
+    it('an aborted move leaves the tree as it was, a later save moves it', async (ctx) => {
+      await skipWithoutReplicaSet(ctx);
+
+      const se = await Location.findById('se').orFail();
+      await abortedTransaction(async (session) => {
+        se.parent = 'af';
+        await se.save({ session });
+      });
+
+      // nothing of the move survives the abort
+      (await Location.verifyPaths()).should.eql([]);
+      locationsToPathObject(await Location.find({})).should.include({
+        Sweden: 'eu#se',
+        Stockholm: 'eu#se#sthlm',
+      });
+
+      // the document still holds the move: saving it outside the transaction applies it
+      await se.save({ session: null });
+      (await Location.verifyPaths()).should.eql([]);
+      locationsToPathObject(await Location.find({})).should.include({
+        Sweden: 'af#se',
+        Stockholm: 'af#se#sthlm',
+      });
+    });
+
+    it('an aborted delete keeps the descendants (onDelete DELETE)', async (ctx) => {
+      await skipWithoutReplicaSet(ctx);
+
+      await abortedTransaction(async (session) => {
+        const se = await Location.findById('se').session(session).orFail();
+        await se.deleteOne({ session });
+      });
+
+      (await Location.countDocuments({ path: /^eu#se/ })).should.equal(3);
+    });
+
+    it('a save that fails, then succeeds with the parent reverted, changes nothing', async () => {
+      const Revert = createModel<LocationAttrs, string>(
+        { _id: String, name: { type: String, unique: true } },
+        { modelName: 'RevertLocation', idType: String }
+      );
+      await Revert.deleteMany({});
+      await Revert.syncIndexes();
+
+      const a = await new Revert({ _id: 'a', name: 'a' }).save();
+      const b = await new Revert({ _id: 'b', name: 'b' }).save();
+      const c = await new Revert({ _id: 'c', name: 'c', parent: a }).save();
+      await new Revert({ _id: 'g', name: 'g', parent: c }).save();
+
+      c.parent = b._id;
+      c.name = 'a';
+      await expect(c.save()).rejects.toThrow(/E11000/);
+
+      c.parent = a._id;
+      c.name = 'c';
+      await c.save();
+
+      (await Revert.verifyPaths()).should.eql([]);
+      locationsToPathObject(
+        await Revert.find({ _id: { $in: ['c', 'g'] } })
+      ).should.eql({ c: 'a#c', g: 'a#c#g' });
+    });
+
+    it('getChildrenTree() returns nothing for a minLevel beyond the regex limits', async () => {
+      (await Location.getChildrenTree({ minLevel: 70000 })).should.eql([]);
+      (await europe.getChildrenTree({ minLevel: 70000 })).should.eql([]);
+    });
+
+    it('verifyPaths() treats a falsy parent id as a root, like save()', async () => {
+      const NumberModel = createModel<{ _id: number; name: string }, number>(
+        { _id: Number, name: String },
+        { modelName: 'NumberLocation', idType: Number }
+      );
+      await NumberModel.deleteMany({});
+      await new NumberModel({ _id: 0, name: 'zero' }).save();
+      const one = await new NumberModel({
+        _id: 1,
+        name: 'one',
+        parent: 0,
+      }).save();
+      await new NumberModel({ _id: 2, name: 'two', parent: 1 }).save();
+      one.path.should.equal('1');
+
+      (await NumberModel.verifyPaths()).should.eql([]);
+    });
+
+    it('rebuildPaths() repairs more documents than one write batch', async () => {
+      await Location.insertMany(
+        Array.from({ length: 1001 }, (_, i) => ({
+          _id: `bulk${i}`,
+          name: `Bulk ${i}`,
+          parent: 'af',
+        }))
+      );
+
+      const bulkWrite = vi.spyOn(Location.collection, 'bulkWrite');
+      try {
+        (await Location.rebuildPaths()).should.eql([]);
+        bulkWrite.mock.calls
+          .map((call) => call[0].length)
+          .should.eql([1000, 1]);
+      } finally {
+        bulkWrite.mockRestore();
+      }
+      (await Location.verifyPaths()).should.eql([]);
+      (await Location.countDocuments({ path: /^af#bulk/ })).should.equal(1001);
+    });
+
+    it('rebuildPaths() does not overwrite a document changed after it was read', async () => {
+      await Location.updateOne({ _id: 'se' }, { $unset: { path: 1 } });
+
+      // a concurrent write lands between the read of the mismatches and their repair
+      const original = Location.collection.bulkWrite.bind(Location.collection);
+      const bulkWrite = vi
+        .spyOn(Location.collection, 'bulkWrite')
+        .mockImplementationOnce(async (...args) => {
+          await Location.updateOne({ _id: 'se' }, { path: 'concurrent' });
+          return original(...args);
+        });
+      try {
+        await Location.rebuildPaths();
+      } finally {
+        bulkWrite.mockRestore();
+      }
+
+      const se = await Location.findById('se').orFail();
+      se.path.should.equal('concurrent');
+    });
+
+    it('getChildrenTree() accepts a maxLevel beyond the regex limits', async () => {
+      for (const maxLevel of [Number.POSITIVE_INFINITY, 100000]) {
+        const tree = await Location.getChildrenTree({ minLevel: 2, maxLevel });
+        tree.map((n) => n.name).should.eql(['Norway', 'Sweden']);
+        (await europe.getChildrenTree({ maxLevel }))
+          .map((n) => n.name)
+          .should.eql(['Norway', 'Sweden']);
+      }
+    });
+
+    it('getChildrenTree() filters levels below a document', async () => {
+      (await sweden.getChildrenTree({ maxLevel: 3 }))
+        .map((n) => n.name)
+        .should.eql(['Stockholm']);
+      (await sweden.getChildrenTree({ maxLevel: 3 }))[0].children.should.eql(
+        []
+      );
+      (await europe.getChildrenTree({ minLevel: 4 }))
+        .map((n) => n.name)
+        .should.eql(['Skansen']);
+      (await europe.getChildrenTree({ minLevel: 3, maxLevel: 2 })).should.eql(
+        []
+      );
+      (await sweden.getChildrenTree({ maxLevel: 2 })).should.eql([]);
+      (await sweden.getChildrenTree({ minLevel: 2.5, maxLevel: 3.5 }))
+        .map((n) => n.name)
+        .should.eql(['Stockholm']);
+    });
+
+    it('getChildrenTree() keeps documents without path when no level is set', async () => {
+      await Location.insertMany([{ _id: 'nopath', name: 'No path' }]);
+      const tree = await Location.getChildrenTree();
+      tree.map((n) => n.name).should.include('No path');
+    });
+
+    it('getChildrenTree() filters levels of ids containing a newline', async () => {
+      const Newline = createModel<LocationAttrs, string>(
+        { _id: String, name: String },
+        { modelName: 'NewlineLocation', idType: String }
+      );
+      await Newline.deleteMany({});
+      const root = await new Newline({ _id: 'r', name: 'root' }).save();
+      await new Newline({ _id: 'x\ny', name: 'newline', parent: root }).save();
+      await new Newline({ _id: 'z', name: 'plain', parent: root }).save();
+
+      const tree = await Newline.getChildrenTree({ maxLevel: 2 });
+      tree[0].children.should.have.length(2);
+      (await root.getChildrenTree({ maxLevel: 2 })).should.have.length(2);
+    });
+
+    it('getChildrenTree() keeps a path filter of the caller with levels', async () => {
+      const tree = await Location.getChildrenTree({
+        filters: { path: /^eu#se/ },
+        maxLevel: 3,
+      });
+      tree.map((n) => n.name).should.eql(['Sweden']);
+      tree[0].children.should.have.length(1);
+      tree[0].children[0].name.should.equal('Stockholm');
     });
 
     it('getChildrenTree() supports exclusion projections', async () => {
@@ -1206,6 +1590,9 @@ describe('mpath plugin', () => {
 
       const children = await root.getAllChildren();
       children.map((n) => n.name).should.eql(['child']);
+
+      const level1 = await Pipe.getChildrenTree({ maxLevel: 1 });
+      level1.map((n) => n.name).should.eql(['root', 'other root']);
     });
   });
 

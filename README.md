@@ -113,31 +113,54 @@ The plugin works through document middleware (`save()`, `deleteOne()`). Operatio
 
 - query-level deletes (`Model.deleteOne()`, `Model.deleteMany()`, `Model.findOneAndDelete()`) leave the children of the deleted documents untouched;
 - query-level updates of `parent` (`Model.updateOne()`, `Model.findOneAndUpdate()`, `bulkWrite()`) do not update `path`;
-- `Model.insertMany()` and documents written before the plugin was added have no `path`.
+- `Model.insertMany()` and documents written before the plugin was added have no `path`;
+- deleting a document loaded without `path` or `parent` (e.g. `findById(id, 'name')`) leaves its descendants untouched,
+  or reparents them as roots;
+- with Mongoose 6, `Model.bulkSave()` moves the descendants of a moved document but not the document itself.
+
+The descendants of a moved document are updated after the document is written, in a `post('save')` hook. Your own
+`post('save')` hooks see the new descendant paths only if they are registered after `schema.plugin(mpathPlugin)`. If
+that update fails (e.g. on a network error), `save()` rejects but the document is already written with its new path,
+and saving it again does not retry the update: run [`rebuildPaths()`](#rebuildpaths).
+
+The hooks read and write through the document's session: a document saved with `save({ session })` or loaded with
+`.session(session)` is moved or deleted inside the transaction. Two cases are not covered:
+
+- with Mongoose 6, `doc.deleteOne({ session })` does not attach the session to the document: load it with
+  `.session(session)` first;
+- a transaction that relies on `transactionAsyncLocalStorage` instead of passing the session explicitly.
 
 ### Existing data
 
 Documents without a `path` cannot be used as parents: `save()` rejects their children. To add the plugin to a collection
-that already has data, or to repair documents written by `insertMany()`, save them from the roots down:
+that already has data, or to repair documents written by `insertMany()` or by any operation listed above, rebuild the
+paths from the `parent` references:
 
 ```javascript
-// assigns a path to every document that has none; parents must be saved before their children
-let pending = await LocationModel.find({ path: { $exists: false } });
-while (pending.length > 0) {
-  const saved = new Set();
-  for (const doc of pending) {
-    const parentDone =
-      !doc.parent || !pending.some((p) => String(p._id) === String(doc.parent));
-    if (parentDone) {
-      doc.markModified('parent');
-      await doc.save();
-      saved.add(doc);
-    }
-  }
-  if (saved.size === 0) throw new Error('cycle in parent references');
-  pending = pending.filter((doc) => !saved.has(doc));
-}
+const unrepairable = await LocationModel.rebuildPaths();
+// documents whose parent does not exist or whose parents form a cycle: fix their `parent`, then run it again
 ```
+
+`verifyPaths()` lists the same mismatches without writing anything: run it in a test or a periodic check to catch
+writes that bypass the plugin. Both read the whole collection: they are maintenance operations, not request-time ones.
+They use `$graphLookup`, which cannot read a sharded collection before MongoDB 5.1.
+
+### Materialized path or `$graphLookup`?
+
+MongoDB can also walk a tree that stores only `parent`, with the
+[`$graphLookup`](https://www.mongodb.com/docs/manual/reference/operator/aggregation/graphLookup/) aggregation stage.
+Neither is better in general:
+
+|                                | mongoose-mpath (`path` stored)                                    | `parent` only + `$graphLookup`                                                           |
+| ------------------------------ | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Move a subtree                 | rewrites the `path` of every descendant                           | one write                                                                                |
+| Derived data that can go stale | `path`, see [What bypasses the plugin](#what-bypasses-the-plugin) | none                                                                                     |
+| All descendants                | one index scan                                                    | one indexed query per level                                                              |
+| Sort and paginate descendants  | a normal `find()` with `sort`, `skip`, `limit`                    | hard: the result is one array, in no order                                               |
+| Limits                         | none in practice                                                  | the result array lives in one document (16 MB), the stage is limited to 100 MB of memory |
+
+Use the plugin when the tree is read often and moved rarely; store only `parent` when the tree changes often, is small,
+or is written by code that does not go through Mongoose.
 
 ## TypeScript
 
@@ -227,6 +250,8 @@ Then, in addition to the [changes from 3.x](#from-3x):
 - [`getImmediateChildren()`](#getimmediatechildren)
 - [`getChildrenTree()`](#getchildrentree)
 - [`getParent()`](#getparent)
+- [`verifyPaths()`](#verifypaths)
+- [`rebuildPaths()`](#rebuildpaths)
 - [`level`](#level)
 
 All examples below are based on the following document hierarchy:
@@ -303,7 +328,7 @@ model.getChildrenTree([args])       // as static
       (Object) options: {},            // mongoose query options
       (String) populate: '',           // string to passed to populate()
       (int) minLevel: 1,               // minimum level to include
-      (int) maxLevel: 9999,            // maximum level to include
+      (int) maxLevel,                  // maximum level to include, no limit by default
       (Mongoose.document) rootDoc      // mongoose document
   }
   ```
@@ -381,6 +406,38 @@ document.getParent([fields], [options])
 ```javascript
 const parent = await sweden.getParent(); // (Object) europe
 const parent = await stockholm.getParent(); // (Object) sweden
+```
+
+### verifyPaths()
+
+Lists the documents whose `path` does not match their chain of `parent` references. Changes nothing. Returns a promise.
+
+**Signature**
+
+```
+model.verifyPaths()
+```
+
+**Example**
+
+```javascript
+await LocationModel.updateOne({ _id: stockholm._id }, { path: 'wrong' }); // bypasses the plugin
+
+const mismatches = await LocationModel.verifyPaths();
+// [{ _id: stockholm._id, path: 'wrong', expectedPath: '<europe id>#<sweden id>#<stockholm id>' }]
+```
+
+`expectedPath` is `null` when the chain cannot be followed: a `parent` that does not exist, or a cycle.
+
+### rebuildPaths()
+
+Rewrites every `path` that does not match its chain of `parent` references, see [Existing data](#existing-data).
+Returns a promise of the documents it could not repair, in the format of [`verifyPaths()`](#verifypaths).
+
+**Signature**
+
+```
+model.rebuildPaths()
 ```
 
 ### level
