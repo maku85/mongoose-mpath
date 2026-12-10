@@ -1,6 +1,6 @@
 {
   "name": "mongoose-mpath",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Mongoose plugin for tree hierarchy using the materialized path pattern.",
   "engines": {
     "node": ">=22.12.0"
